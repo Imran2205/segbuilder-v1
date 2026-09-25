@@ -9,8 +9,9 @@ import logging
 import base64
 import shutil
 import zipfile
+import json
 
-from ..resources import load_file, write_file, file_exists, serve_file, get_files_in_directory, file_download
+from ..resources import load_file, write_file, delete_file, file_exists, serve_file, get_files_in_directory, file_download
 
 class SB_project_image:
     """
@@ -42,9 +43,10 @@ class SB_project_image:
         self.__filename = image_file
         self.__file_prefix = image_file
         self.__file_suffix = ""
-        if len(image_file) > 4 and (image_file[-4:] == ".jpg" or image_file[-4:] == ".png"):
-            self.__file_prefix = image_file[:-4]
-            self.__file_suffix = image_file[-4:]
+        file_prefix, file_suffix = os.path.splitext(image_file)
+        if file_suffix.lower() in {".jpg", ".jpeg", ".png"}:
+            self.__file_prefix = file_prefix
+            self.__file_suffix = file_suffix
         self.__image_path = "images/"+self.__username+"/"+self.__project+"/"+self.__filename
         self.__masks_path = "image_masks/"+self.__username+"/"+self.__project+"/"+self.__file_prefix+".sgbdi"
         self.__segments_path = "segmented_images/"+self.__username+"/"+self.__project+"/"+self.__file_prefix+".png"
@@ -71,8 +73,10 @@ class SB_project_image:
         image = ImageOps.exif_transpose(image)
         image_array = np.array(image)
 
-        # If the image is not RGB, convert it to RGB
-        if image_array.shape[2] == 4:
+        # If the image is not RGB, convert it to RGB.
+        if image_array.ndim == 2:
+            image_array = cv2.cvtColor(image_array, cv2.COLOR_GRAY2RGB)
+        elif image_array.shape[2] == 4:
             image_array = cv2.cvtColor(image_array, cv2.COLOR_RGBA2RGB)
         elif image_array.shape[2] == 1:
             image_array = cv2.cvtColor(image_array, cv2.COLOR_GRAY2RGB)
@@ -201,10 +205,25 @@ class SB_project_image:
         combined_labels = new_mask_labels+old_mask_labels
         filtered_masks = [combined_masks[i] for i in range(len(combined_masks)) if combined_labels[i] != "DELETE" ]
         filtered_labels = [combined_labels[i] for i in range(len(combined_masks)) if combined_labels[i] != "DELETE" ]
-        savable_data = {"image": self.load_image(), "masks": filtered_masks, "labels": list(filtered_labels)}
+        self.replace_archive(filtered_masks, filtered_labels)
+
+    def replace_archive(self, masks, labels):
+        """Replace this image's mask archive with a complete mask/label set."""
+        masks = list(masks or [])
+        labels = list(labels or [])
+        if len(masks) != len(labels):
+            raise ValueError("Each mask must have exactly one label")
+
+        savable_data = {
+            "image": self.load_image(),
+            "masks": masks,
+            "labels": labels,
+        }
         pickle_data = pickle.dumps(savable_data)
         compressed_pickle_data = gzip.compress(pickle_data)
         write_file(self.__masks_path,compressed_pickle_data)
+        self.__masks = masks
+        self.__labels = labels
 
     def save_segmented_image(self,new_segmented_image):
         """
@@ -216,6 +235,19 @@ class SB_project_image:
             base64_img_data = new_segmented_image.split(',')[1]
             img_bytes = base64.b64decode(base64_img_data)
             write_file(self.__segments_path,img_bytes)
+
+    def clear_segmented_image(self):
+        """Remove a composite that no longer corresponds to the current masks."""
+        delete_file(self.__segments_path)
+        self.__segmented_image = None
+
+    def delete_all_masks(self):
+        """Delete this image's mask archive and its now-stale composite image."""
+        delete_file(self.__masks_path)
+        delete_file(self.__segments_path)
+        self.__masks = []
+        self.__labels = []
+        self.__segmented_image = None
 
 class SB_project:
     """
@@ -240,6 +272,7 @@ class SB_project:
         self.__project_name = project_name
         self.__images_dir_path = "images/"+self.__username+"/"+self.__project_name
         self.__segmented_images_dir_path = "segmented_images/"+self.__username+"/"+self.__project_name
+        self.__sam_parameters_path = self.__images_dir_path+"/sam_parameters.json"
 
     def get_image_names(self):
         """
@@ -247,7 +280,33 @@ class SB_project:
 
         :return: A list of image filenames.
         """
-        return get_files_in_directory(self.__images_dir_path)
+        supported_extensions = {".jpg", ".jpeg", ".png"}
+        return [
+            filename
+            for filename in get_files_in_directory(self.__images_dir_path)
+            if os.path.splitext(filename)[1].lower() in supported_extensions
+        ]
+
+    def load_sam_parameters(self):
+        """Load this dataset's saved SAM parameters, or return None."""
+        parameter_bytes = load_file(self.__sam_parameters_path)
+        if not parameter_bytes:
+            return None
+        try:
+            parameters = json.loads(parameter_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as error:
+            logging.warning(
+                "Could not load SAM parameters from %s: %s",
+                self.__sam_parameters_path,
+                error,
+            )
+            return None
+        return parameters if isinstance(parameters, dict) else None
+
+    def save_sam_parameters(self, parameters):
+        """Save this dataset's SAM parameters as readable JSON."""
+        parameter_bytes = json.dumps(parameters, indent=2, sort_keys=True).encode("utf-8")
+        write_file(self.__sam_parameters_path, parameter_bytes)
     
     def get_cover_image_url(self):
         """
@@ -260,7 +319,7 @@ class SB_project:
         """
         logging.debug("SBDEBUG: About to get the cover image for "+self.__project_name)
         cover_image = "assets/eyelogo.png"
-        image_names = get_files_in_directory(self.__images_dir_path)
+        image_names = self.get_image_names()
 
         if len(image_names) > 0:
             img_path = os.path.join(self.__images_dir_path,image_names[0])
@@ -295,18 +354,11 @@ class SB_project:
             #strip out leading space
             if filename[0] == " ":
                 filename = filename[1:]
-            filename_plus_png = filename
+            file_prefix, _ = os.path.splitext(filename)
 
-            # figure out the name that the segmented image will have - it's the base filename plus png (even if the original was a jpg)
-            if len(filename) > 4 and filename[-4] == ".":
-                filename_plus_png = filename[:-4]
-            filename_plus_png += ".png"
-
-            # figure out the name of the SegBuilder archive file (.sgbdi) - it's the base file name plus .sgbdi
-            filename_plus_sgbdi = filename
-            if len(filename) > 4 and filename[-4] == ".":
-                filename_plus_sgbdi = filename[:-4]
-            filename_plus_sgbdi += ".sgbdi"  
+            # Derived files use the source image's complete stem, including for .jpeg.
+            filename_plus_png = file_prefix + ".png"
+            filename_plus_sgbdi = file_prefix + ".sgbdi"
 
 
             # download the original image file

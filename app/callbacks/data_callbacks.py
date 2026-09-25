@@ -16,6 +16,18 @@ from ..resources import get_db_item
 from ..project_models import SB_project_image, SB_project
 from ..resources import write_file
 
+SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+
+
+def _safe_upload_name(filename):
+    """Keep only the browser-provided filename, never a client-side path."""
+    return os.path.basename(str(filename).replace("\\", "/"))
+
+
+def _is_supported_image(filename):
+    return os.path.splitext(filename)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS
+
+
 def register_data_callbacks(app):
 
     @app.callback(
@@ -148,27 +160,31 @@ def register_data_callbacks(app):
 
                 # iterate over uploaded files
                 for content, name in zip(list_of_contents, list_of_names):
+                    name = _safe_upload_name(name)
 
-                    # check if it's an image file (jpg or png)
-                    if len(name) > 4 and (name[-4:] == ".jpg" or name[-4:] == ".png"):
-                        data = content.split(',')[1]
+                    # Accept common JPEG/PNG filename variants case-insensitively.
+                    if _is_supported_image(name):
+                        data = content.split(',', 1)[1]
                         filename_on_server = "images/"+username+"/"+selected_project+"/"+name
                         img_bytes = base64.b64decode(data)
-
-                        write_file(filename_on_server,img_bytes)
 
                         # Convert bytes to a numpy array
                         nparr = np.frombuffer(img_bytes, np.uint8)
 
-                        # Decode the numpy array as image
+                        # Validate the data before storing it as an image.
                         img_np = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                        if img_np is None:
+                            children.append(html.Div('File "{}" was not uploaded because it is not a valid image.'.format(name)))
+                            continue
+
+                        write_file(filename_on_server,img_bytes)
 
                         # add success message to notifications
                         children.append(html.Div('File "{}" uploaded successfully.'.format(name)))
 
                     # check if it is a SegBuilder archive (with masks and labels)
-                    elif len(name) > 6 and name[-6:] == ".sgbdi":
-                        data = content.split(',')[1]
+                    elif os.path.splitext(name)[1].lower() == ".sgbdi":
+                        data = content.split(',', 1)[1]
                         filename_on_server = "image_masks/"+username+"/"+selected_project+"/"+name
                         try:
                             write_file(filename_on_server,base64.b64decode(data))
@@ -178,7 +194,7 @@ def register_data_callbacks(app):
                             return f"Error uploading sgbdi file: {e}", True  # Return the error message
                     # other file types are not supported
                     else:
-                        children.append(html.Div('File "{}" not uploaded - must be .jpg or .png image or a .sgbdi SegBuilder archive'.format(name)))
+                        children.append(html.Div('File "{}" not uploaded - must be a .jpg, .jpeg, or .png image or a .sgbdi SegBuilder archive'.format(name)))
                 return children, True
             return no_update, no_update
         except Exception as e:  # Catch any exceptions

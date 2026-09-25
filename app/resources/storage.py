@@ -31,6 +31,15 @@ def file_exists(path):
     return _full_path(path).exists()
 
 
+def delete_file(path):
+    """Delete one explicitly addressed local-storage file if it exists."""
+    try:
+        _full_path(path).unlink(missing_ok=True)
+    except OSError as error:
+        logging.error("Could not delete %s: %s", path, error)
+        raise
+
+
 def serve_file(path):
     """Return the URL exposed by the Flask local-storage route."""
     return "/local-storage/" + quote(str(path).replace(os.sep, "/"))

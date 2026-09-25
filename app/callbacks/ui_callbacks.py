@@ -12,11 +12,13 @@ import numpy as np
 import logging
 import cv2
 import plotly.graph_objs as go
+import time
 
 from ..data import get_user_from_session
-from ..project_models import SB_project_image
+from ..project_models import SB_project_image, SB_project
 from ..utils import populate_files, create_mask_cards, hex_to_rgb, make_composite_image, create_mask_from_paths, add_meta_info_to_masks, contours_from_mask, plotly_shapes_from_contours, get_label_options, get_label_colors_dict,  generate_label_cards
 from ..resources import get_db_item, put_db_item
+from ..services import SamError, generate_sam_masks, normalize_sam_parameters
 
 CANVAS_WIDTH = 600
 
@@ -184,12 +186,14 @@ def register_ui_callbacks(app):
             Input("create-project-button","n_clicks"),
             Input("upload-notify","children"),
             Input("refresh-button","n_clicks"),
+            Input("sam-result","children"),
+            Input("delete-all-result","children"),
 
             State("create-project-name-input","value"),
             State('selected-project','data'),
             prevent_initial_call = True
     )
-    def tab_navigation(files_n_clicks,project_cards_n_clicks,create_project_n_clicks,upload_notification,refresh_button_clicks,new_project_name,curr_selected_project):
+    def tab_navigation(files_n_clicks,project_cards_n_clicks,create_project_n_clicks,upload_notification,refresh_button_clicks,sam_result,delete_all_result,new_project_name,curr_selected_project):
         """
         Callback to handle switching between tabs or doing something else (like creating a new project) that switches to
         a new tab by default.
@@ -269,6 +273,10 @@ def register_ui_callbacks(app):
         # handle when the refresh button has been clicked on the files tab
         elif callback_context.triggered_id == "refresh-button" and refresh_button_clicks:
             return populate_files(username,curr_selected_project), no_update, no_update, no_update, no_update, no_update, no_update
+
+        # Refresh the file status after locally generated SAM masks are stored.
+        elif callback_context.triggered_id in ("sam-result", "delete-all-result"):
+            return populate_files(username,curr_selected_project), no_update, no_update, no_update, no_update, no_update, no_update
         
         # something else happened
         elif callback_context.triggered[0]["value"] is None: #!! Do I still need this?
@@ -321,7 +329,211 @@ def register_ui_callbacks(app):
         return no_update, no_update
 
     @app.callback(
-            Output({'type': 'delete-button', 'index': ALL}, 'n_clicks'),
+        Output("generate-sam-masks-button", "disabled"),
+        Output("generate-sam-masks-button", "title"),
+        Output("generate-sam-masks-button", "children"),
+        Input("selected-image", "data"),
+        Input("sam-result", "children"),
+        Input("sam-replace-existing", "value"),
+        Input("new-mask-store", "data"),
+        State("selected-project", "data"),
+    )
+    def update_sam_button_state(selected_image_name, sam_result, replace_existing, unsaved_masks, selected_project):
+        """Require explicit confirmation before replacing an existing archive."""
+        username = get_user_from_session()
+        if not username or not selected_project or not selected_image_name:
+            return True, "Select an image first", "Segment Image with SAM"
+        if unsaved_masks:
+            return True, "Save or discard the unsaved manual masks before running SAM", "Segment Image with SAM"
+
+        image_obj = SB_project_image(username, selected_project, selected_image_name)
+        if image_obj.has_masks():
+            replacement_confirmed = "replace" in (replace_existing or [])
+            return (
+                not replacement_confirmed,
+                "Enable 'Replace existing masks' in SAM generation settings to regenerate",
+                "Regenerate Masks with SAM",
+            )
+        return False, "Generate masks locally with Segment Anything", "Segment Image with SAM"
+
+    @app.callback(
+        Output("sam-replace-existing", "value"),
+        Input("selected-image", "data"),
+        prevent_initial_call=True,
+    )
+    def reset_sam_replacement_confirmation(selected_image_name):
+        """Do not carry destructive replacement confirmation to another image."""
+        return []
+
+    @app.callback(
+        Output("sam-points-per-side", "value"),
+        Output("sam-crop-layers", "value"),
+        Output("sam-min-mask-area", "value"),
+        Output("sam-pred-iou-threshold", "value"),
+        Output("sam-stability-threshold", "value"),
+        Output("sam-nms-threshold", "value"),
+        Output("sam-max-masks", "value"),
+        Input("selected-project", "data"),
+        prevent_initial_call=True,
+    )
+    def load_dataset_sam_parameters(selected_project):
+        """Restore SAM settings from the selected dataset's JSON file."""
+        username = get_user_from_session()
+        if not username or not selected_project:
+            raise PreventUpdate
+        project = SB_project(username, selected_project)
+        parameters = normalize_sam_parameters(project.load_sam_parameters())
+        return (
+            parameters["points_per_side"],
+            parameters["crop_layers"],
+            parameters["minimum_mask_area"],
+            parameters["pred_iou_threshold"],
+            parameters["stability_threshold"],
+            parameters["nms_threshold"],
+            parameters["maximum_masks"],
+        )
+
+    @app.callback(
+        Output("sam-settings-save-status", "children"),
+        Input("sam-points-per-side", "value"),
+        Input("sam-crop-layers", "value"),
+        Input("sam-min-mask-area", "value"),
+        Input("sam-pred-iou-threshold", "value"),
+        Input("sam-stability-threshold", "value"),
+        Input("sam-nms-threshold", "value"),
+        Input("sam-max-masks", "value"),
+        State("selected-project", "data"),
+        prevent_initial_call=True,
+    )
+    def save_dataset_sam_parameters(points_per_side, crop_layers, minimum_mask_area, pred_iou_threshold, stability_threshold, nms_threshold, maximum_masks, selected_project):
+        """Persist edited SAM settings inside the selected dataset folder."""
+        username = get_user_from_session()
+        if not username or not selected_project:
+            raise PreventUpdate
+        parameters = normalize_sam_parameters(
+            {
+                "points_per_side": points_per_side,
+                "crop_layers": crop_layers,
+                "minimum_mask_area": minimum_mask_area,
+                "pred_iou_threshold": pred_iou_threshold,
+                "stability_threshold": stability_threshold,
+                "nms_threshold": nms_threshold,
+                "maximum_masks": maximum_masks,
+            }
+        )
+        SB_project(username, selected_project).save_sam_parameters(parameters)
+        return f"saved:{time.time_ns()}"
+
+    @app.callback(
+        Output("delete-all-masks-button", "disabled"),
+        Input("selected-image", "data"),
+        Input("sam-result", "children"),
+        Input("delete-all-result", "children"),
+        Input("new-mask-store", "data"),
+        State("selected-project", "data"),
+    )
+    def update_delete_all_button_state(selected_image_name, sam_result, delete_result, unsaved_masks, selected_project):
+        """Enable bulk deletion only when the selected image has masks."""
+        username = get_user_from_session()
+        if not username or not selected_project or not selected_image_name:
+            return True
+        image_obj = SB_project_image(username, selected_project, selected_image_name)
+        return not (image_obj.has_masks() or bool(unsaved_masks))
+
+    @app.callback(
+        Output("delete-all-masks-confirm", "displayed"),
+        Input("delete-all-masks-button", "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def show_delete_all_confirmation(n_clicks):
+        return bool(n_clicks)
+
+    @app.callback(
+        Output("delete-all-result", "children"),
+        Output("delete-all-notify", "children"),
+        Output("delete-all-notify", "is_open"),
+        Input("delete-all-masks-confirm", "submit_n_clicks"),
+        State("selected-project", "data"),
+        State("selected-image", "data"),
+        prevent_initial_call=True,
+    )
+    def delete_all_masks(submit_n_clicks, selected_project, selected_image_name):
+        """Delete every saved mask after explicit browser confirmation."""
+        if not submit_n_clicks:
+            raise PreventUpdate
+        username = get_user_from_session()
+        if not username or not selected_project or not selected_image_name:
+            return no_update, "Select an image first.", True
+
+        image_obj = SB_project_image(username, selected_project, selected_image_name)
+        image_obj.delete_all_masks()
+        result_token = f"{selected_image_name}:deleted:{time.time_ns()}"
+        return result_token, f"All masks for {selected_image_name} were deleted.", True
+
+    @app.callback(
+        Output("sam-result", "children"),
+        Output("sam-notify", "children"),
+        Output("sam-notify", "is_open"),
+        Output("sam-notify", "header"),
+        Output("sam-notify", "icon"),
+        Input("generate-sam-masks-button", "n_clicks"),
+        State("selected-project", "data"),
+        State("selected-image", "data"),
+        State("sam-replace-existing", "value"),
+        State("sam-points-per-side", "value"),
+        State("sam-crop-layers", "value"),
+        State("sam-min-mask-area", "value"),
+        State("sam-pred-iou-threshold", "value"),
+        State("sam-stability-threshold", "value"),
+        State("sam-nms-threshold", "value"),
+        State("sam-max-masks", "value"),
+        prevent_initial_call=True,
+    )
+    def generate_masks_with_sam(n_clicks, selected_project, selected_image_name, replace_existing, points_per_side, crop_layers, minimum_mask_area, pred_iou_threshold, stability_threshold, nms_threshold, maximum_masks):
+        """Generate and persist SAM masks in the existing SegBuilder archive."""
+        if not n_clicks:
+            raise PreventUpdate
+
+        username = get_user_from_session()
+        if not username or not selected_project or not selected_image_name:
+            return no_update, "Select an image before running SAM.", True, "SAM not started", "warning"
+
+        image_obj = SB_project_image(username, selected_project, selected_image_name)
+        if image_obj.has_masks() and "replace" not in (replace_existing or []):
+            return no_update, "Enable 'Replace existing masks' in SAM generation settings first.", True, "SAM not started", "warning"
+
+        try:
+            sam_parameters = {
+                "points_per_side": points_per_side,
+                "crop_layers": crop_layers,
+                "minimum_mask_area": minimum_mask_area,
+                "pred_iou_threshold": pred_iou_threshold,
+                "stability_threshold": stability_threshold,
+                "nms_threshold": nms_threshold,
+                "maximum_masks": maximum_masks,
+            }
+            sam_parameters = normalize_sam_parameters(sam_parameters)
+            SB_project(username, selected_project).save_sam_parameters(sam_parameters)
+            masks, device = generate_sam_masks(image_obj.load_image(), sam_parameters)
+            if not masks:
+                return no_update, "SAM did not find any masks in this image.", True, "No masks found", "warning"
+
+            label_options = get_label_options(username, selected_project)
+            default_label = label_options[0] if label_options else "unlabeled"
+            image_obj.replace_archive(masks, [default_label] * len(masks))
+            image_obj.clear_segmented_image()
+            result_token = f"{selected_image_name}:{time.time_ns()}"
+            message = f"Generated {len(masks)} masks locally using SAM on {device}."
+            return result_token, message, True, "SAM segmentation complete", "success"
+        except SamError as error:
+            logging.exception("SAM segmentation failed")
+            return no_update, str(error), True, "SAM segmentation failed", "danger"
+        except Exception as error:
+            logging.exception("Unexpected SAM segmentation failure")
+            return no_update, f"Unexpected SAM error: {error}", True, "SAM segmentation failed", "danger"
+
+    @app.callback(
+        Output({'type': 'delete-button', 'index': ALL}, 'n_clicks'),
             Output("mask-card-move-to-front","data"),
             Output("mask-move-to-front","data"),
             Input({'type': 'front-button', 'index': ALL}, 'n_clicks'),
@@ -443,6 +655,8 @@ def register_ui_callbacks(app):
         Input({'type': 'new-front-button', 'index': ALL}, 'n_clicks'),
         Input("save-notify",'children'),
         Input("edit-button-polygon-data","data"),
+        Input("sam-result", "children"),
+        Input("delete-all-result", "children"),
 
         State('selected-project','data'),
         State('new-mask-store','data'),
@@ -454,7 +668,7 @@ def register_ui_callbacks(app):
         State('graph-draw','figure'),
         prevent_initial_call=True
     )
-    def update_annotation_page(selected_image_name,generate_manual_n_clicks,gen_composite_n_clicks,new_front_mask_card,nfb_n_clicks,save_notify,edit_button_polygon_data,selected_project,current_new_masks,current_new_display_cards,closed_paths,labels,new_labels,new_front_mask,curr_fig_image):
+    def update_annotation_page(selected_image_name,generate_manual_n_clicks,gen_composite_n_clicks,new_front_mask_card,nfb_n_clicks,save_notify,edit_button_polygon_data,sam_result,delete_all_result,selected_project,current_new_masks,current_new_display_cards,closed_paths,labels,new_labels,new_front_mask,curr_fig_image):
         """
         Callback to update the annotation page based on various user actions such as selecting an image, generating masks, moving masks, and saving changes.
 
@@ -498,7 +712,7 @@ def register_ui_callbacks(app):
             return no_update, curr_fig_image, no_update, no_update, no_update, no_update
         
         # Handle selecting a new image or completing a save - load everything 
-        elif callback_context.triggered_id == "selected-image" or callback_context.triggered_id == "save-notify":
+        elif callback_context.triggered_id in ("selected-image", "save-notify", "sam-result", "delete-all-result"):
             if not selected_image_name:
                 raise PreventUpdate
 
